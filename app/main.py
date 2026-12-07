@@ -65,7 +65,7 @@ class Service:
 
     def __init__(self, index: Index, analyzer, writer):
         self.index, self.analyzer, self.writer = index, analyzer, writer
-        self.base_docs = index.docs  # 공지를 뺀 홈페이지, 규정, 연락처
+        self.base_index = index  # 공지를 뺀 홈페이지, 규정, 연락처. 시작할 때 만든 것을 계속 씀
         self.notices: list[Doc] = []
         self._pending: list[Doc] | None = None
         self._lock = threading.Lock()
@@ -99,8 +99,8 @@ class Service:
                     self._rebuilding = False
                     return
             try:
-                index = Index(self.base_docs + notices, self.index.aliases, self.index.embedder, self.index.data_dir,
-                              known=self.index.known)
+                index = Index(notices, self.index.aliases, self.index.embedder, self.index.data_dir,
+                              known=self.index.known, base=self.base_index)
                 index.build()
             except Exception:  # 여기서 스레드가 죽으면 작업 중 표시가 남아 이후 목록이 처리되지 않음
                 log.exception("공지 색인 만들기 실패")

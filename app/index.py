@@ -92,8 +92,11 @@ class Keyword:
 
 class Index:
     def __init__(self, docs: list[Doc], aliases: list[Alias], embedder: Embedder, data_dir: Path,
-                 known: dict[str, np.ndarray] | None = None):
-        self.docs, self.aliases, self.embedder, self.data_dir = docs, aliases, embedder, data_dir
+                 known: dict[str, np.ndarray] | None = None, base: "Index | None" = None):
+        """base를 주면 docs(공지)의 색인만 새로 만들고 base의 색인은 그대로 함께 씀"""
+        self.base, own = base, docs
+        self.docs = base.docs + own if base else own
+        self.aliases, self.embedder, self.data_dir = aliases, embedder, data_dir
         # 로컬에서 미리 계산해 커밋한 파일. 운영은 읽기만 함(scripts/build_embeddings.py)
         self.cache = data_dir / f"embeddings-{embedder.name}.npz"
         # 공지를 바꿔 다시 만들 때는 이전 색인의 벡터를 받아 새 창만 계산하고, 파일에는 저장하지 않음(공지는 매번 BE가 다시 보냄)
@@ -102,9 +105,10 @@ class Index:
         self.embedded, self.ready, self.error = 0, False, None
         self.vectors = np.zeros((0, 0), dtype=np.float32)
         # 제목은 키워드에 한 번 더 넣어 메뉴 경로, 조문 제목을 무겁게 봄
-        self.keyword = Keyword([f"{d.title} {d.title} {d.text}" for d in docs])
-        self.groups = np.array([d.group for d in docs])
-        self.addenda = np.array([d.kind == "addenda" for d in docs])
+        # keyword, vectors, owner는 이 색인이 직접 만든 몫만 담음. 단어 희소도(IDF)도 그 안에서 계산함
+        self.keyword = Keyword([f"{d.title} {d.title} {d.text}" for d in own])
+        self.groups = np.array([d.group for d in self.docs])
+        self.addenda = np.array([d.kind == "addenda" for d in self.docs])
         self._current = {a.old: a.new for a in aliases if a.new and a.new != a.old}
         # 긴 이름부터 맞춰 "교육대학원, 교회법대학원 교학팀"이 "교학팀"보다 먼저 잡히게 함
         names = sorted(self._current, key=len, reverse=True)
@@ -120,13 +124,14 @@ class Index:
 
     def _build(self) -> None:
         # 조각마다 검색용 창을 만들고, 창이 어느 조각 것인지 기억함
-        texts = [(i, w) for i, d in enumerate(self.docs) for w in windows(d.text)]
+        start = len(self.base.docs) if self.base else 0
+        texts = [(i, w) for i, d in enumerate(self.docs[start:], start) for w in windows(d.text)]
         self.owner = np.array([i for i, _ in texts], dtype=int)
         digests = [hashlib.sha1(w.encode()).hexdigest() for _, w in texts]
         current = set(digests)
         known: dict[str, np.ndarray] = {}
-        if self._seed is not None:
-            known = {k: v for k, v in self._seed.items() if k in current}
+        if self.base or self._seed is not None:
+            known = {k: v for k, v in (self._seed or {}).items() if k in current}
         elif self.cache.exists():
             data = np.load(self.cache)
             # 지금 쓰지 않는 옛 벡터는 버려 파일이 다시 수집할 때마다 커지지 않게 함
@@ -138,7 +143,7 @@ class Index:
             known.update({h: np.asarray(v, dtype=np.float32) for (h, _), v in
                           zip(missing, self.embedder.embed_documents([w for _, w in missing]))})
             self.embedded = len(self.docs)
-            if self._seed is None:
+            if not self.base and self._seed is None:
                 self._save(known)
         matrix = np.stack([known[h] for h in digests]).astype(np.float32) if digests else np.zeros((0, 1), np.float32)
         self.vectors = matrix / np.clip(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-12, None)
@@ -159,8 +164,12 @@ class Index:
         q = np.asarray(self.embedder.embed_query(query), dtype=np.float32)
         # 조각 점수 = 그 조각에 속한 창 중 가장 가까운 창의 점수
         similarity = np.full(len(self.docs), -1.0, dtype=np.float32)
-        np.maximum.at(similarity, self.owner, self.vectors @ (q / max(float(np.linalg.norm(q)), 1e-12)))
-        keyword = self.keyword.scores(query)
+        q = q / max(float(np.linalg.norm(q)), 1e-12)
+        parts = [self.base, self] if self.base else [self]  # base의 벡터는 복사하지 않고 따로 계산함
+        for part in parts:
+            if len(part.owner):
+                np.maximum.at(similarity, part.owner, part.vectors @ q)
+        keyword = np.concatenate([part.keyword.scores(query) for part in parts])
         include_addenda = any(w in query for w in ("부칙", "시행일", "경과조치"))
         hits: list[Hit] = []
         for group, quota in QUOTA.items():

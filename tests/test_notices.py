@@ -27,12 +27,19 @@ def test_rebuilding_with_notices_embeds_only_new_windows_and_keeps_the_file(inde
     before = (tmp_path / "embeddings-fake.npz").read_bytes()
     embedder = FakeEmbedder()
     notice = notice_doc({**SCHOLARSHIP, "published_at": SCHOLARSHIP["publishedAt"], "deadline_at": SCHOLARSHIP["deadlineAt"]})
-    rebuilt = Index(DOCS + [notice], ALIASES, embedder, tmp_path, known=index.known)
+    rebuilt = Index([notice], ALIASES, embedder, tmp_path, known=index.known, base=index)
     rebuilt.build()
     assert rebuilt.ready and embedder.calls == 1  # 공지 창만 계산
     assert (tmp_path / "embeddings-fake.npz").read_bytes() == before
     hits = rebuilt.search("성적우수 장학금 신청")
     assert [h.doc.id for h in hits if h.doc.group == "notice"] == ["notice-CRAWLED:7"]
+    # 기본 색인은 다시 만들지 않고, 새 색인은 공지 몫만 가짐
+    assert len(rebuilt.keyword.lengths) == 1 and len(rebuilt.vectors) == 1
+    assert {h.doc.group for h in hits} >= {"site", "notice"}
+    # 같은 공지로 다시 만들면 이전 공지 벡터를 써서 계산하지 않음
+    again = Index([notice], ALIASES, embedder, tmp_path, known=rebuilt.known, base=index)
+    again.build()
+    assert embedder.calls == 1
 
 
 def test_notice_sync_swaps_the_index_and_answers_from_the_notice(index):
